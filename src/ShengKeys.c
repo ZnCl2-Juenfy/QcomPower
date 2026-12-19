@@ -27,6 +27,7 @@
 #include "sm8550_tlmm.h"
 #include "shengkeys_hall.h"
 #include "win_file_log.h"
+#include "WinShengFpcWakeIpc.h"
 
 #define KEYS_VENDOR_ID      0x2717U /* Xiaomi */
 #define KEYS_PRODUCT_ID     0x5850U /* Sheng Keys */
@@ -153,6 +154,10 @@ typedef struct _KEYS_EXT {
     PCALLBACK_OBJECT hall_cb_obj;
     PVOID          hall_cb_reg;
     SHENGKEYS_HALL hall; /* pending_lock serializes decisions with report order. */
+    /* Fingerprint wake-on-touch bridge (WinShengFpc.sys -> HID System Wake Up) */
+    PCALLBACK_OBJECT fpc_wake_cb_obj;
+    PVOID          fpc_wake_cb_reg;
+    uint64_t       fpc_wake_last_ms; /* pending_lock: 2s re-trigger throttle. */
 } KEYS_EXT;
 
 static KEYS_EXT *get_ext(PDEVICE_OBJECT Dev) {
@@ -566,6 +571,32 @@ static VOID KeysHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argum
     keys_hall_update(ext, (ULONG)(uintptr_t)Argument1, FALSE);
 }
 
+/* Fingerprint wake-on-touch: WinShengFpc.sys detected a finger while all
+ * displays were off (Modern Standby S0ix). Emit the same System Wake Up pulse
+ * the Hall lid-open path uses, so Windows turns the display on through the
+ * input stack. Runs at <= DISPATCH_LEVEL: no waits, allocation or file I/O.
+ * A committed lid-close owns the sleep, so a covered sensor never wakes it. */
+static VOID KeysFpcWakeCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    (void)Argument2;
+    KEYS_EXT *ext = (KEYS_EXT *)CallbackContext;
+    if (!ext || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) return;
+    if ((ULONG)(uintptr_t)Argument1 != WINSHENG_FPC_WAKE_ARG_TOUCH) return;
+
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    uint64_t now = keys_now_ms();
+    /* Ignore a resting finger for 2s after a wake, and never fight an explicit
+     * lid-close (pending or committed) or tablet-mode veto. */
+    BOOLEAN allow = !ext->hall.deadline_ms && !ext->hall.effective_lid_closed &&
+                    (ext->fpc_wake_last_ms == 0 || now < ext->fpc_wake_last_ms ||
+                     (now - ext->fpc_wake_last_ms) >= 2000U);
+    if (allow) {
+        ext->fpc_wake_last_ms = now;
+        queue_system_locked(ext, SHENG_SYSTEM_WAKE, TRUE);
+    }
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (allow) drain_reports(ext);
+}
+
 static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext) {
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: begin\r\n");
     ext->pon_apid = -1;
@@ -670,7 +701,22 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     }
     if (!ext->hall_cb_reg)
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: Hall unavailable, buttons only\r\n");
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.4.0: OK PDC SPI 481 + D0/4s SPMI self-heal\r\n");
+    /* Fingerprint wake-on-touch bridge: WinShengFpc.sys notifies this object when
+     * a finger touches the sensor while the display is off. Register last so the
+     * watchdog and work item are already live when the first notification lands. */
+    {
+        UNICODE_STRING u; OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&u, WINSHENG_FPC_WAKE_CB_NAME);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ext->fpc_wake_cb_obj, &oa, TRUE, TRUE)) && ext->fpc_wake_cb_obj) {
+            ext->fpc_wake_cb_reg = ExRegisterCallback(ext->fpc_wake_cb_obj, KeysFpcWakeCallback, ext);
+        }
+        if (ext->fpc_wake_cb_reg)
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: ShengFpcWake listener registered\r\n");
+        else
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: ShengFpcWake unavailable, no fingerprint wake\r\n");
+    }
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.5.0: OK PDC SPI 481 + Hall arbitration + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -686,6 +732,8 @@ static VOID KeysStop(KEYS_EXT *ext) {
         ObDereferenceObject(ext->wd_thread);
         ext->wd_thread = NULL;
     }
+    if (ext->fpc_wake_cb_reg) { ExUnregisterCallback(ext->fpc_wake_cb_reg); ext->fpc_wake_cb_reg = NULL; }
+    if (ext->fpc_wake_cb_obj) { ObDereferenceObject(ext->fpc_wake_cb_obj); ext->fpc_wake_cb_obj = NULL; }
     if (ext->hall_cb_reg) { ExUnregisterCallback(ext->hall_cb_reg); ext->hall_cb_reg = NULL; }
     if (ext->hall_cb_obj) { ObDereferenceObject(ext->hall_cb_obj); ext->hall_cb_obj = NULL; }
     if (ext->irq_obj) {
