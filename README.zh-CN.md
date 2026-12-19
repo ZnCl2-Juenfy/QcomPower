@@ -11,6 +11,8 @@
 
 - 经 ADSP `battmgr` 上报电量、双电芯 mWh 容量、健康度与充放电状态
 - 音量加/减与电源 GPIO 按键上报
+- HyperOS 风格的霍尔盖合/平板模式仲裁，盖合带 400 ms 去抖
+- 指纹触摸唤醒桥接：监听 [`FpcFingerprint`](https://github.com/SharkyWoA/FpcFingerprint)（`WinShengFpc` v1.0.50.0+）经 `\Callback\ShengFpcWake` 发来的通知，发出与霍尔开盖相同的 HID System Wake Up 脉冲，使息屏（Modern Standby）时触摸指纹即可点亮屏幕。盖合待定或已生效时不唤醒，手指持续按压有 2 秒节流。契约见 `src/WinShengFpcWakeIpc.h`（两仓字节一致）。
 
 作为子模块集成于 [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng)。
 

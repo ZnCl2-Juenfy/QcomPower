@@ -11,6 +11,8 @@ Qualcomm PM8550 / PM8550B battery class miniport (`QcomPower.sys`) and GPIO hard
 
 - Battery percentage, dual-cell mWh capacity, SOH, and charging telemetry via ADSP `battmgr`
 - Volume Up / Down and Power GPIO key reporting
+- HyperOS-style Hall lid/tablet arbitration with a 400 ms close debounce
+- Fingerprint wake-on-touch bridge: listens on `\Callback\ShengFpcWake` from [`FpcFingerprint`](https://github.com/SharkyWoA/FpcFingerprint) (`WinShengFpc` v1.0.50.0+) and emits the same HID System Wake Up pulse as Hall lid-open, so a finger touch turns the display on during Modern Standby. A pending or committed lid-close vetoes the wake, and a resting finger is throttled for 2 s. Contract: `src/WinShengFpcWakeIpc.h` (byte-identical in both repos).
 
 Built as part of [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng).
 
