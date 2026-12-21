@@ -1,17 +1,32 @@
-/* Host tests for the fingerprint wake-on-touch decision used by
- * KeysFpcWakeCallback: 2s resting-finger throttle plus lid-close veto.
- * Mirrors the exact predicate in src/ShengKeys.c so the policy is pinned. */
+/* Exercise the exact predicate used under pending_lock in KeysFpcWakeCallback. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "shengkeys_hall.h"
 
-/* Same predicate as KeysFpcWakeCallback (under pending_lock). */
 static int fpc_wake_allow(uint64_t deadline_ms, uint32_t effective_lid_closed,
                           uint64_t last_ms, uint64_t now_ms)
 {
-    return !deadline_ms && !effective_lid_closed &&
-           (last_ms == 0 || now_ms < last_ms || (now_ms - last_ms) >= 2000U);
+    SHENGKEYS_HALL h = {0, effective_lid_closed, deadline_ms};
+    return shengkeys_fpc_wake_allowed(&h, h.mask, last_ms, now_ms);
+}
+
+static void test_display_off_close(void)
+{
+    SHENGKEYS_HALL h;
+    shengkeys_hall_init(&h, 0);
+    /* TLMM may lead the Hall callback. */
+    assert(!shengkeys_fpc_wake_allowed(&h, SHENG_HALL_LID, 0, 10));
+    assert(!shengkeys_hall_update(&h, SHENG_HALL_LID, 20));
+    assert(!shengkeys_fpc_wake_allowed(&h, 0, 0, 21));
+    /* Watchdog sees display off and re-baselines instead of emitting sleep. */
+    shengkeys_hall_init(&h, SHENG_HALL_LID);
+    assert(!h.deadline_ms && !h.effective_lid_closed);
+    assert(!shengkeys_fpc_wake_allowed(&h, h.mask, 0, 420));
+    assert(shengkeys_fpc_wake_allowed(&h, SHENG_HALL_LID | SHENG_HALL_TABLET, 0, 421));
+    assert(shengkeys_fpc_wake_allowed(&h, SHENG_HALL_TABLET, 0, 422));
+    assert(!shengkeys_hall_update(&h, 0, 423));
+    assert(shengkeys_fpc_wake_allowed(&h, 0, 0, 424));
 }
 
 static void test_first_touch_wakes(void)
@@ -61,6 +76,7 @@ static void test_wake_bit_matches_hall(void)
 
 int main(void)
 {
+    test_display_off_close();
     test_first_touch_wakes();
     test_resting_finger_throttled();
     test_lid_close_vetoes_wake();
