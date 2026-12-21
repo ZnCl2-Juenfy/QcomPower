@@ -27,6 +27,7 @@
 #include "sm8550_tlmm.h"
 #include "shengkeys_hall.h"
 #include "ShengKeyChords.h"
+#include "ShengTorch.h"
 #include "win_file_log.h"
 #include "WinShengFpcWakeIpc.h"
 
@@ -110,7 +111,15 @@ static const uint8_t g_KeysReportDesc[] = {
     0x85, CHORD_REPORT, 0x15, 0x00, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01,
     0x09, 0x02, 0x81, 0x02, /* Input: 1 Up, 2 Down */
     0x09, 0x03, 0xB1, 0x02, /* Feature: enabled mask */
-    0xC0
+    0xC0,
+
+    /* Independent feature-only collection, FF58:4. Two-byte reports.
+     * GET 4 status, SET 4 off/start/renew. GET/SET 5 level 1..16. */
+    0x06, 0x58, 0xFF, 0x09, 0x04, 0xA1, 0x01,
+    0x85, TORCH_POWER_REPORT, 0x15, 0x00, 0x25, 0x08, 0x75, 0x08, 0x95, 0x01,
+    0x09, 0x05, 0xB1, 0x02,
+    0x85, TORCH_LEVEL_REPORT, 0x15, 0x01, 0x25, TORCH_LEVELS,
+    0x09, 0x06, 0xB1, 0x02, 0xC0
 };
 
 static const HID_DESCRIPTOR g_KeysHidDesc = {
@@ -134,6 +143,12 @@ typedef struct _KEYS_EXT {
     uint32_t       last_mask;
     CHORD_STATE    chords;
     uint64_t       chord_lease;
+    int            torch_apid;
+    TORCH_CONTROL  torch;       /* pending_lock */
+    TORCH_HW       torch_hw;    /* watchdog only */
+    BOOLEAN        torch_cleanup;
+    PIRP           torch_power_irp;
+    PDEVICE_OBJECT torch_power_next;
     uint32_t       spurious;
     uint32_t       irq_count;
     PKINTERRUPT    irq_obj;
@@ -261,6 +276,148 @@ static uint64_t keys_now_ms(void) {
     uint64_t ticks = (uint64_t)KeQueryPerformanceCounter(&freq).QuadPart;
     uint64_t hz = (uint64_t)freq.QuadPart;
     return (ticks / hz) * 1000U + (ticks % hz) * 1000U / hz;
+}
+
+/* Only the watchdog talks to the flash peripheral. The button ISR and the
+ * worker use different APIDs. No SPMI transaction runs under pending_lock. */
+#define TORCH_DISPLAY_OFF 1U
+#define TORCH_DX          2U
+
+static int torch_read(void *ctx, uint8_t reg, uint8_t *val) {
+    KEYS_EXT *ext = ctx;
+    return spmi_obs_read8(ext, ext->torch_apid, reg, val);
+}
+
+static int torch_write(void *ctx, uint8_t reg, uint8_t val) {
+    KEYS_EXT *ext = ctx;
+    if (reg == 0x4e && (val & 1)) {
+        /* A stop or sleep may have raced the configuration writes. */
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+        int arm = ext->torch.state == TORCH_STARTING && !ext->torch.blocked &&
+                  !torch_expired(&ext->torch, keys_now_ms()) &&
+                  !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE);
+        KeReleaseSpinLock(&ext->pending_lock, irql);
+        if (!arm) return 0;
+    }
+    return spmi_chn_write8(ext, ext->torch_apid, reg, val);
+}
+
+/* No IRQ routing required. Reject ambiguous mappings and non-APPS owners. */
+static int torch_find_apid(KEYS_EXT *ext, uint32_t ver) {
+    int found = -1;
+    if ((ver >> 28) != 7) return -1;
+    for (uint32_t i = 0; i < ext->apids; ++i) {
+        uint32_t map = mmio_read32(ext->core_va, SPMI_APID_MAP + 4U * i);
+        if (((map >> 8) & 0xfffU) != 0x1eeU ||
+            (mmio_read32(ext->cnfg_va, 4U * i) & 7U) != 0) continue;
+        if (found >= 0) return -1;
+        found = (int)i;
+    }
+    return found;
+}
+
+static int keys_torch_cleanup(KEYS_EXT *ext) {
+    TORCH_HW *h = &ext->torch_hw;
+    if (!h->dirty) return 1;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (torch_stop(h, ext)) {
+            h->next_peak = keys_now_ms() + TORCH_PEAK_MS;
+            return 1;
+        }
+        ws_sleep_ms(2);
+    }
+    return 0;
+}
+
+/* A power-down that races a live torch is deferred to the watchdog. It
+ * forwards the IRP after bounded cleanup, even on a permanent bus error.
+ * No blocking waits in power dispatch, and no periodic retries in Dx. */
+static void keys_torch_forward_power(KEYS_EXT *ext) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    PIRP irp = ext->torch_power_irp;
+    PDEVICE_OBJECT next = ext->torch_power_next;
+    ext->torch_power_irp = NULL;
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (irp) {
+        PoStartNextPowerIrp(irp);
+        (void)PoCallDriver(next, irp);
+    }
+}
+
+/* Return the next absolute deadline, or zero for no torch work. */
+static uint64_t keys_torch_tick(KEYS_EXT *ext) {
+    TORCH_CONTROL *c = &ext->torch;
+    TORCH_HW *h = &ext->torch_hw;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    uint8_t state = c->state, level = c->requested;
+    uint64_t now = keys_now_ms();
+    int expired = torch_active(c) && torch_expired(c, now);
+    int run = torch_active(c) && !expired && !c->blocked;
+    int idle = (!torch_active(c) && state != TORCH_STOPPING && !ext->torch_cleanup) ||
+               ((c->blocked & TORCH_DX) && !ext->torch_power_irp);
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (idle) return 0;
+
+    uint8_t result = expired ? TORCH_TIMEOUT : TORCH_OFF;
+    /* Leave a small scheduling margin for the current write. If the I/O
+     * itself crosses this point, the next deadline is already due. */
+    uint64_t sample = state == TORCH_STARTING ? now : now + 25U;
+    if (run) {
+        result = state == TORCH_STARTING ? torch_start(h, ext, level, now)
+                                        : torch_update(h, ext, level, sample);
+    }
+    irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    now = keys_now_ms();
+    if (c->state == TORCH_STOPPING || c->blocked ||
+        __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) result = TORCH_OFF;
+    else if (torch_active(c) && torch_expired(c, now)) result = TORCH_TIMEOUT;
+    if (result == TORCH_ON) {
+        c->state = TORCH_ON;
+        c->applied = level;
+        uint64_t next = now + 250U;
+        if (h->peak_end > sample && h->peak_end - 25U < next) next = h->peak_end - 25U;
+        if (c->expires < next) next = c->expires;
+        if (c->end < next) next = c->end;
+        KeReleaseSpinLock(&ext->pending_lock, irql);
+        return next;
+    }
+    c->state = TORCH_STOPPING;
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+
+    int clean = keys_torch_cleanup(ext);
+    irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    ext->torch_cleanup = !clean;
+    c->state = clean ? result : TORCH_FAULT;
+    int dx = (c->blocked & TORCH_DX) != 0;
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (dx) keys_torch_forward_power(ext);
+    return clean || dx ? 0 : keys_now_ms() + 1000U;
+}
+
+static void keys_torch_power(KEYS_EXT *ext, uint8_t reason, int block) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    torch_block(&ext->torch, reason, block);
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+}
+
+static NTSTATUS keys_torch_feature(KEYS_EXT *ext, HID_XFER_PACKET *p, int write) {
+    NTSTATUS result = STATUS_SUCCESS;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+    TORCH_CONTROL *c = &ext->torch;
+    if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) {
+        result = STATUS_DEVICE_NOT_READY;
+    } else if (write) {
+        if (ext->torch_cleanup || !torch_request(c, p->reportId, p->reportBuffer[1], keys_now_ms()))
+            result = STATUS_INVALID_PARAMETER;
+    } else {
+        p->reportBuffer[0] = p->reportId;
+        p->reportBuffer[1] = p->reportId == TORCH_POWER_REPORT ? torch_status(c)
+                             : c->state == TORCH_ON ? c->applied : c->requested;
+    }
+    KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (write && NT_SUCCESS(result)) KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+    return result;
 }
 
 /* Queue under pending_lock. Reserve room for a system press and release
@@ -436,20 +593,20 @@ static NTSTATUS NTAPI KeysDisplayStateCb(const void *SettingGuid, PVOID Value, U
     if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
     LONG entering = (*(const ULONG *)Value == 0U) ? 1L : 0L;
     LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
-    if (prev != entering) {
-        KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
-    }
+    if (prev != entering) keys_torch_power(ext, TORCH_DISPLAY_OFF, entering);
     return STATUS_SUCCESS;
 }
 
 static VOID NTAPI KeysWatchdogThread(PVOID Context) {
     KEYS_EXT *ext = (KEYS_EXT *)Context;
+    uint64_t check_at = 0;
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
+        uint64_t torch_at = keys_torch_tick(ext);
         /* An auto-reset event covers changes between unlocking and waiting.
          * Recheck the absolute deadline on every wake, including early ones. */
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
         uint64_t deadline = ext->hall.deadline_ms;
-        uint64_t now = deadline ? keys_now_ms() : 0;
+        uint64_t now = keys_now_ms();
         BOOLEAN off = __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0;
         if (deadline && now >= deadline) {
             uint32_t live = keys_hall_sample(ext);
@@ -471,14 +628,20 @@ static VOID NTAPI KeysWatchdogThread(PVOID Context) {
         }
         KeReleaseSpinLock(&ext->pending_lock, irql);
 
+        if (torch_at && (!deadline || torch_at < deadline)) deadline = torch_at;
+        if (!off) {
+            if (!check_at) check_at = now + 4000U;
+            if (!deadline || check_at < deadline) deadline = check_at;
+        } else check_at = 0;
         LARGE_INTEGER interval;
-        interval.QuadPart = deadline ? -(LONGLONG)(deadline - now) * 10000LL : -40000000LL;
+        interval.QuadPart = deadline > now ? -(LONGLONG)(deadline - now) * 10000LL : 0;
         (void)KeWaitForSingleObject(&ext->wd_wake_ev, Executive, KernelMode, FALSE,
-                                    off && !deadline ? NULL : &interval);
+                                    deadline ? &interval : NULL);
         if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0)
             break;
-        if (deadline || __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0)
+        if (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) || keys_now_ms() < check_at)
             continue;
+        check_at = 0;
         if (!ext->chn_va || !ext->pdc_va || !ext->irq_obj)
             continue;
         if (__atomic_load_n(&ext->work_queued, __ATOMIC_ACQUIRE) != 0)
@@ -504,6 +667,9 @@ static VOID NTAPI KeysWatchdogThread(PVOID Context) {
             KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
         }
     }
+    if (!keys_torch_cleanup(ext))
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStop: torch cleanup failed\r\n");
+    keys_torch_forward_power(ext);
     KeSetEvent(&ext->wd_exited, 0, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -672,6 +838,12 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     __atomic_store_n(&ext->isr_latched_gpio, 0, __ATOMIC_RELEASE);
     KeInitializeSpinLock(&ext->pending_lock);
     ext->chords = (CHORD_STATE){0};
+    ext->torch_apid = torch_find_apid(ext, ver);
+    ext->torch = (TORCH_CONTROL){ .state = ext->torch_apid >= 0 ? TORCH_OFF : TORCH_UNSUPPORTED,
+                                  .requested = TORCH_LEVELS, .applied = TORCH_LEVELS };
+    ext->torch_hw = (TORCH_HW){0};
+    ext->torch_cleanup = FALSE;
+    ext->torch_power_irp = NULL;
     __atomic_store_n(&ext->chord_lease, 0ULL, __ATOMIC_RELEASE);
     ext->pending_head = 0;
     ext->pending_tail = 0;
@@ -693,7 +865,9 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         return st;
     }
     hid_enable_read(&ext->read);
-    (void)PoRegisterPowerSettingCallback(Dev, g_KeysGuidConsoleDisplayState, KeysDisplayStateCb, ext, &ext->lpe_cb_handle);
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(Dev, g_KeysGuidConsoleDisplayState,
+                                                  KeysDisplayStateCb, ext, &ext->lpe_cb_handle)))
+        ext->torch.state = TORCH_UNSUPPORTED;
     HANDLE th = NULL;
     st = PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, KeysWatchdogThread, ext);
     if (!NT_SUCCESS(st)) return st;
@@ -733,7 +907,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         else
             ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: ShengFpcWake unavailable, no fingerprint wake\r\n");
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.0.2: OK PDC SPI 481 + Hall arbitration + chords + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.0.3: OK torch HID + PDC SPI 481 + Hall arbitration + chords + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -807,11 +981,17 @@ static NTSTATUS KeysInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
     case IOCTL_HID_SET_FEATURE:
     case IOCTL_HID_GET_FEATURE: {
         HID_XFER_PACKET *packet = (HID_XFER_PACKET *)buf;
-        if (!packet || packet->reportId != CHORD_REPORT || !packet->reportBuffer ||
+        if (!packet || !packet->reportBuffer ||
             packet->reportBufferLen < 2U) {
             st = STATUS_INVALID_PARAMETER;
             break;
         }
+        if (packet->reportId == TORCH_POWER_REPORT || packet->reportId == TORCH_LEVEL_REPORT) {
+            st = keys_torch_feature(ext, packet, code == IOCTL_HID_SET_FEATURE);
+            if (NT_SUCCESS(st)) info = 2U;
+            break;
+        }
+        if (packet->reportId != CHORD_REPORT) { st = STATUS_INVALID_PARAMETER; break; }
         uint64_t now = keys_now_ms();
         if (code == IOCTL_HID_SET_FEATURE) {
             uint8_t mask = packet->reportBuffer[1];
@@ -876,16 +1056,66 @@ static NTSTATUS KeysAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Fdo) {
     return STATUS_SUCCESS;
 }
 
+/* Equivalent to IoCopyCurrentIrpStackLocationToNext in the full WDK. A
+ * pending request must keep its own stack location and pending flag. */
+static PIO_STACK_LOCATION keys_copy_power(PIO_STACK_LOCATION sl) {
+    PIO_STACK_LOCATION next = sl - 1;
+    next->MajorFunction = sl->MajorFunction;
+    next->MinorFunction = sl->MinorFunction;
+    next->Flags = sl->Flags;
+    next->Control = 0;
+    next->Parameters = sl->Parameters;
+    next->FileObject = sl->FileObject;
+    return next;
+}
+
+static NTSTATUS NTAPI KeysD0Complete(PDEVICE_OBJECT Dev, PIRP Irp, PVOID Context) {
+    (void)Dev;
+    KEYS_EXT *ext = Context;
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (NT_SUCCESS(Irp->IoStatus.Status) && !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) {
+        keys_torch_power(ext, TORCH_DX, 0);
+        __atomic_store_n(&ext->resume_pending, 1, __ATOMIC_RELEASE);
+        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+    }
+    ExReleaseRundownProtection(&ext->rundown);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS KeysPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     KEYS_EXT *ext = get_ext(Dev);
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     if (sl->MinorFunction == IRP_MN_SET_POWER &&
         sl->Parameters.Power.Type == DevicePowerState &&
-        sl->Parameters.Power.State == PowerDeviceD0 &&
-        ext && ext->irq_obj && ext->chn_va && ext->pdc_va) {
-        __atomic_store_n(&ext->resume_pending, 1, __ATOMIC_RELEASE);
-        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+        ext && ext->irq_obj && ext->chn_va && ext->pdc_va &&
+        !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) {
+        if (sl->Parameters.Power.State == PowerDeviceD0) {
+            if (ExAcquireRundownProtection(&ext->rundown)) {
+                PIO_STACK_LOCATION next = keys_copy_power(sl);
+                next->CompletionRoutine = (PVOID)KeysD0Complete;
+                next->Context = ext;
+                next->Control = 0xe0; /* success, error, cancel */
+                PoStartNextPowerIrp(Irp);
+                return PoCallDriver(h->NextDeviceObject, Irp);
+            }
+        } else {
+            KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+            torch_block(&ext->torch, TORCH_DX, 1);
+            int defer = (ext->torch.state == TORCH_STOPPING || ext->torch_cleanup) &&
+                        !ext->torch_power_irp && !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE);
+            if (defer) {
+                keys_copy_power(sl);
+                IoMarkIrpPending(Irp);
+                ext->torch_power_irp = Irp;
+                ext->torch_power_next = h->NextDeviceObject;
+            }
+            KeReleaseSpinLock(&ext->pending_lock, irql);
+            if (defer) {
+                KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+                return STATUS_PENDING;
+            }
+        }
     }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
